@@ -16,16 +16,108 @@ and stores the per-pair calibration data that cannot live on either the qubit
 or the cavity alone.
 """
 import logging
+from contextlib import nullcontext
 from dataclasses import field
 from typing import Any, Dict, Optional
 
+import numpy as np
+
 from quam.core import QuamComponent, quam_dataclass
 from quam_builder.architecture.superconducting.components.xy_drive import XYDriveIQ
-from qm.qua import align, assign, declare, fixed, if_, else_, strict_timing_, wait, while_
+from qm.qua import (
+    align,
+    assign,
+    declare,
+    fixed,
+    frame_rotation_2pi,
+    if_,
+    else_,
+    reset_frame,
+    strict_timing_,
+    wait,
+    while_,
+)
 
 _logger = logging.getLogger(__name__)
 
-__all__ = ["CavityTransmonPair", "SidebandTransition"]
+__all__ = ["CavityTransmonPair", "SidebandStarkPulseRecord", "SidebandTransition"]
+
+
+@quam_dataclass
+class SidebandStarkPulseRecord(QuamComponent):
+    """Snapshot of the sideband pulse settings a stored Stark phase was measured with.
+
+    The parasitic phases in ``SidebandTransition.stark_phases`` are properties of
+    the *pulse* (rung, length, amplitude, shape), not of the sequence the SNAP
+    layer sits in, and they scale roughly as 1 / (pulse length).  Storing the
+    settings they were measured at lets a later compile step detect that a stored
+    phase has gone stale because the sideband pulse was re-calibrated, instead of
+    silently applying a wrong correction.
+
+    Compare against the live settings with
+    :meth:`CavityTransmonPair.current_stark_pulse_record` and :meth:`matches`.
+
+    Attributes:
+        sideband_amplitude:    Amplitude [V] of the ``sideband_square`` operation on
+                               ``CavityTransmonPair.sideband_drive`` at measurement time.
+        pi_flat_top_length_ns: Flat-top duration [ns] of the π-pulse the SNAP layer
+                               was built from (i.e. the ``pi_flat_top_length_ns`` of
+                               the owning :class:`SidebandTransition`, or the explicit
+                               override the node was run with).
+        ramp_length_ns:        Length [ns] of one ``sideband_ramp_up`` /
+                               ``sideband_ramp_down`` sin² ramp.  The total π-pulse
+                               length is ``pi_flat_top_length_ns + 2 × ramp_length_ns``.
+        n_rep:                 Number of SNAP layers the fringe was amplified over in
+                               the measuring node.  Provenance only — the stored
+                               phases are already per-layer (the node divides the
+                               measured fringe shift by ``n_rep``), so this does not
+                               take part in the staleness comparison.
+    """
+
+    sideband_amplitude: Optional[float] = None
+    pi_flat_top_length_ns: Optional[int] = None
+    ramp_length_ns: Optional[int] = None
+    n_rep: Optional[int] = None
+
+    #: Fields that define pulse identity, and so decide staleness.  ``n_rep`` is
+    #: deliberately excluded: it is an amplification factor, not a pulse property.
+    _IDENTITY_FIELDS = ("sideband_amplitude", "pi_flat_top_length_ns", "ramp_length_ns")
+
+    def matches(self, other: "SidebandStarkPulseRecord", rel_tol: float = 1e-6) -> bool:
+        """Return True when *other* describes the same sideband pulse as ``self``.
+
+        Compares only the pulse-identity fields (amplitude, flat-top length, ramp
+        length); ``n_rep`` is ignored.  A field that is ``None`` on either side is
+        treated as unknown and therefore **not** a mismatch, so a partially filled
+        record never spuriously reports staleness.
+
+        Args:
+            other:   The record to compare against, typically the live one from
+                     :meth:`CavityTransmonPair.current_stark_pulse_record`.
+            rel_tol: Relative tolerance for the float comparison of the amplitude.
+        """
+        if other is None:
+            return False
+        for name in self._IDENTITY_FIELDS:
+            a, b = getattr(self, name), getattr(other, name)
+            if a is None or b is None:
+                continue
+            if isinstance(a, float) or isinstance(b, float):
+                scale = max(abs(float(a)), abs(float(b)), 1e-30)
+                if abs(float(a) - float(b)) / scale > rel_tol:
+                    return False
+            elif int(a) != int(b):
+                return False
+        return True
+
+    def describe(self) -> str:
+        """Return a short one-line human-readable summary, for log and error messages."""
+        return (
+            f"amp={self.sideband_amplitude}, "
+            f"flat_top={self.pi_flat_top_length_ns} ns, "
+            f"ramp={self.ramp_length_ns} ns, "
+            f"n_rep={self.n_rep}"
+        )
 
 
 @quam_dataclass
@@ -119,6 +211,58 @@ class SidebandTransition(QuamComponent):
     resonator_f_fock_hz: Optional[float] = None
     sideband_cooling_time: Optional[int] = None
     decay: Optional[float] = None
+
+    stark_phases: Dict[str, float] = field(default_factory=dict)
+    """Parasitic AC-Stark phases [rad] that one SNAP layer on *this* sideband
+    transition leaves on the Fock levels it does not address, keyed by the
+    **receiving Fock level as a decimal string** (``"1"``, ``"2"``, …).  String
+    keys are used so the dict survives JSON serialisation unchanged.
+
+    **Sign convention.**  A SNAP layer acts on the cavity as
+
+        |m⟩  →  exp(i · phi_m) |m⟩,      phi_0 = 0,
+
+    i.e. ``|0⟩`` has no sideband partner and is the phase reference.  The value
+    stored here is ``phi_m`` for a level ``m`` the layer does **not** address,
+    in radians, wrapped to ``(-pi, pi]``.
+
+    The phase is stored **per layer**: the measuring node divides the fringe
+    shift it observes by its ``n_rep``, so these values are directly usable for
+    a single layer and must be multiplied by the repetition count by the caller.
+
+    Which level receives which phase follows from the rung geometry.  Transition
+    ``f{k}g{k+1}`` is the two-photon transition ``|f,k⟩ ↔ |g,k+1⟩``; a layer on
+    it addresses Fock level ``k+1`` and off-resonantly drives the neighbouring
+    rung, Stark-shifting the level that rung addresses.  So on this sample:
+
+    * ``transitions["f0g1"].stark_phases["2"]``  — phase left on ``|2⟩`` by an
+      f0g1 layer (``s12`` in the node's notation).
+    * ``transitions["f1g2"].stark_phases["1"]``  — phase left on ``|1⟩`` by an
+      f1g2 layer (``s21``).
+
+    This holds the AC-Stark phase **only**.  The cavity self-Kerr phase depends
+    on elapsed time rather than on a pulse, and is cancelled by the equal-timing
+    reference branch of the measuring node, so it is deliberately not folded in
+    here.  Calibrated by node 22 (sideband SNAP Stark phase)."""
+
+    stark_pulse_record: Optional[SidebandStarkPulseRecord] = None
+    """The sideband pulse settings ``stark_phases`` (and ``snap_theta_offset``)
+    were measured at.  ``None`` until calibrated by node 22.  Compare against
+    :meth:`CavityTransmonPair.current_stark_pulse_record` to detect that the
+    stored phases went stale because the sideband pulse was re-calibrated — the
+    phases scale roughly as 1 / (pulse length), so they do not survive a change
+    of amplitude, flat-top length or ramp length."""
+
+    snap_theta_offset: Optional[float] = None
+    """Measured offset [rad] of the phase knob of a SNAP layer on this transition,
+    for the level the layer *does* address (Fock ``k+1`` for ``f{k}g{k+1}``).
+
+    A layer programmed with angle ``theta`` actually writes
+    ``theta + snap_theta_offset`` on the addressed level.  Measured by
+    configuration C of node 22, which programs a known ``theta`` on the addressed
+    level and checks that the node returns it.  ``None`` means the offset has not
+    been measured, or was measured and found negligible, and callers should treat
+    it as ``0.0``.  Same radian sign convention as ``stark_phases``."""
 
 
 @quam_dataclass
@@ -313,6 +457,279 @@ class CavityTransmonPair(QuamComponent):
                 sideband_drive.play("sideband_square", amplitude_scale=amplitude_scale)
             sideband_drive.play("sideband_ramp_down", amplitude_scale=amplitude_scale)
 
+    def resolve_flat_top_clk(self, k: int, override_ns: Optional[int] = None) -> int:
+        """Return the flat-top duration in clock cycles for the f{k}g{k+1} pi-pulse.
+
+        Args:
+            k:           Transition index (0 = f0g1).
+            override_ns: Explicit flat-top duration [ns]; when given it wins over
+                         the calibrated value.  Must be a multiple of 4 ns.
+
+        Raises:
+            ValueError: When no override is given and the transition has no
+                calibrated ``pi_flat_top_length_ns``.
+        """
+        if override_ns is not None:
+            return int(override_ns) // 4
+        tr = self.transitions.get(f"f{k}g{k+1}")
+        if tr is None or not tr.pi_flat_top_length_ns:
+            raise ValueError(
+                f"No calibrated pi_flat_top_length_ns for transition f{k}g{k+1}. "
+                "Run the fNgN1 time-Rabi node (06b) first, or pass an explicit duration."
+            )
+        return int(tr.pi_flat_top_length_ns) // 4
+
+    def play_sideband_snap_layer_qua(
+        self,
+        k: int,
+        theta: float,
+        n_rep: int = 1,
+        flat_top_duration_clk=None,
+        amplitude_scale=None,
+        set_frequency: bool = True,
+        dphi_sign: int = 1,
+        strict_timing: bool = True,
+    ) -> None:
+        """Play a sideband SNAP layer on the f{k}g{k+1} transition.
+
+        A sideband SNAP layer is two back-to-back pi-pulses on the same rung, the
+        second one's drive phase advanced relative to the first.  The closed loop
+
+            |g,k+1⟩ → |f,k⟩ → |g,k+1⟩
+
+        returns the transmon to |g⟩ and writes a geometric phase on the *addressed*
+        Fock level |k+1⟩, while leaving |0⟩ untouched (|0⟩ has no sideband partner
+        and is therefore the phase reference).
+
+        **Phase convention.**  For a two-level manifold {|g,k+1⟩, |f,k⟩} driven with
+        phase phi, a pi-pulse is ``U(phi) = -i[[0, exp(-i phi)], [exp(i phi), 0]]``,
+        so two pi-pulses whose phases differ by ``dphi`` give
+
+            U(phi2) U(phi1) = -diag(exp(-i dphi), exp(+i dphi))
+
+        and hence ``|g,k+1⟩ → exp(i (pi - dphi)) |g,k+1⟩``.  Writing the intended
+        ``exp(i theta)`` therefore requires ``dphi = pi - theta``, which is applied
+        here as a frame rotation between the two pulses.  This matches the
+        convention already used by the selective-transmon
+        :meth:`~quam_builder.architecture.superconducting.cavity.cavity_operations.SNAPGate.apply`
+        (``frame_rotation(phi0 + pi - theta)``), so the two SNAP flavours agree.
+
+        The frame on the sideband drive is reset at entry, and again at exit when
+        ``reset_frame_after`` is set, so the layer is self-contained and the phase
+        knob cannot leak into later pulses that share this element.  Every rung of
+        the sideband ladder lives on the *same* physical element, so this matters.
+
+        Timing is fixed by construction: each repetition plays exactly two shaped
+        pi-pulses.  A timing-matched reference branch (used to cancel the
+        deterministic ``2 pi f t`` rotation and the cavity self-Kerr phase) is
+        obtained by calling this with ``amplitude_scale=0.0``, which keeps the
+        pulse and instruction stream identical while applying no drive.
+
+        Args:
+            k:                     Transition index (0 = f0g1, 1 = f1g2).  Note this
+                                   is the QuAM ``fock_level`` convention; the layer
+                                   addresses Fock level ``k + 1``.
+            theta:                 Phase [rad] to write on the addressed Fock level.
+            n_rep:                 Number of layers played back to back.  The phase
+                                   written is ``n_rep * theta`` and any parasitic
+                                   phase is amplified by the same factor, which is
+                                   how a small Stark phase is made measurable.
+            flat_top_duration_clk: Flat-top duration in clock cycles for each
+                                   pi-pulse.  When ``None`` the calibrated value for
+                                   this transition is resolved via
+                                   :meth:`resolve_flat_top_clk`.
+            amplitude_scale:       Uniform amplitude scaling for all pulses.  ``None``
+                                   uses the calibrated amplitudes; ``0.0`` gives a
+                                   timing-matched silent reference.
+            set_frequency:         When True (default) retune the sideband drive to
+                                   this transition first.  Pass False when the caller
+                                   has already set the frequency.
+            dphi_sign:             ``+1`` (default) advances the second pulse by
+                                   ``pi - theta`` as derived above; ``-1`` advances it
+                                   by ``theta - pi`` instead.  Only an experiment can
+                                   decide which matches the hardware, so this is left
+                                   adjustable rather than hard-coded.
+            strict_timing:         Wrap each repetition's two pi-pulses in
+                                   ``strict_timing_()`` so they are played back to
+                                   back with no scheduling gap.  A gap would add its
+                                   own ``2 pi f dt`` phase to the layer.  Set False if
+                                   the QOP compiler cannot meet the constraint.
+        """
+        sideband_drive = self.sideband_drive
+
+        if dphi_sign not in (1, -1):
+            raise ValueError(f"dphi_sign must be +1 or -1; got {dphi_sign!r}")
+
+        if flat_top_duration_clk is None:
+            flat_top_duration_clk = self.resolve_flat_top_clk(k)
+
+        if set_frequency:
+            sb_rf = self.get_transition_rf(k)
+            if_offset = int(sb_rf - sideband_drive.RF_frequency)
+            sideband_drive.update_frequency(int(sideband_drive.intermediate_frequency) + if_offset)
+
+        # dphi = pi - theta, expressed in turns because frame_rotation_2pi takes turns.
+        dphi_turns = (int(dphi_sign) * (np.pi - float(theta)) / (2 * np.pi)) % 1.0
+
+        reset_frame(sideband_drive.name)
+        # One strict_timing_ block around *all* repetitions, not one per repetition:
+        # that keeps the layers contiguous too, so the total played duration is
+        # exactly snap_layer_total_length_ns() and a plain wait of that length is a
+        # genuine timing match.
+        with strict_timing_() if strict_timing else nullcontext():
+            for _ in range(int(n_rep)):
+                self.play_sideband_flattop(
+                    flat_top_duration_clk=flat_top_duration_clk,
+                    amplitude_scale=amplitude_scale,
+                )
+                frame_rotation_2pi(dphi_turns, sideband_drive.name)
+                self.play_sideband_flattop(
+                    flat_top_duration_clk=flat_top_duration_clk,
+                    amplitude_scale=amplitude_scale,
+                )
+                # Undo this repetition's advance so every repetition starts from the
+                # same frame and the n_rep layers are genuinely identical.
+                reset_frame(sideband_drive.name)
+
+    # ------------------------------------------------------------------
+    # Parasitic SNAP Stark phase helpers
+    # ------------------------------------------------------------------
+
+    def snap_layer_total_length_ns(self, k: int, n_rep: int = 1, override_ns: Optional[int] = None) -> int:
+        """Return the total played length [ns] of a SNAP layer on f{k}g{k+1}.
+
+        One layer is two shaped pi-pulses, each ``flat_top + 2 * ramp`` long, so the
+        total is ``n_rep * 2 * (flat_top + 2 * ramp)``.  Used by the measuring node
+        to build a reference branch of exactly matching duration.
+
+        This is the *played* length and assumes the pulses are contiguous, which is
+        what :meth:`play_sideband_snap_layer_qua` guarantees via ``strict_timing``.
+        With ``strict_timing=False`` the compiler may insert gaps and the real
+        duration can exceed this, so a wait of this length would no longer match.
+        """
+        flat_top_ns = self.resolve_flat_top_clk(k, override_ns) * 4
+        ramp_ns = int(self.sideband_drive.operations["sideband_ramp_up"].length)
+        return int(n_rep) * 2 * (flat_top_ns + 2 * ramp_ns)
+
+    def current_stark_pulse_record(
+        self,
+        k: int,
+        override_ns: Optional[int] = None,
+        n_rep: Optional[int] = None,
+    ) -> SidebandStarkPulseRecord:
+        """Build a :class:`SidebandStarkPulseRecord` from the *live* pulse settings.
+
+        This is what a stored record is compared against to decide whether a stored
+        Stark phase is still valid.  The measuring node also uses it to stamp the
+        record it writes.
+
+        Args:
+            k:           Transition index (0 = f0g1).
+            override_ns: Flat-top duration [ns] actually used, when it differed from
+                         the calibrated ``pi_flat_top_length_ns``.
+            n_rep:       Repetition count to record (provenance only).
+        """
+        ops = self.sideband_drive.operations
+        return SidebandStarkPulseRecord(
+            sideband_amplitude=float(ops["sideband_square"].amplitude),
+            pi_flat_top_length_ns=self.resolve_flat_top_clk(k, override_ns) * 4,
+            ramp_length_ns=int(ops["sideband_ramp_up"].length),
+            n_rep=None if n_rep is None else int(n_rep),
+        )
+
+    def snap_layer_phase_vector(
+        self,
+        k: int,
+        theta: float,
+        max_fock: int,
+        n_rep: int = 1,
+        on_stale: str = "warn",
+    ) -> list:
+        """Return the phases [rad] a SNAP layer on f{k}g{k+1} applies to Fock 0..max_fock.
+
+        This is the read side of the parasitic-phase calibration, intended for a
+        sequence compiler: given the layer you are about to play, it tells you the
+        phase every Fock level actually picks up, including the levels the layer
+        does not address.
+
+        The returned vector follows the convention documented on
+        :attr:`SidebandTransition.stark_phases`: entry *m* is ``phi_m`` in
+        ``|m⟩ → exp(i phi_m) |m⟩``, with ``phi_0 = 0``.  Specifically:
+
+        * level 0           → ``0.0`` (phase reference, no sideband partner)
+        * level ``k + 1``   → ``n_rep * (theta + snap_theta_offset)``  (addressed)
+        * any other level m → ``n_rep * stark_phases[str(m)]`` when calibrated,
+          else ``0.0``
+
+        Levels with no calibration return ``0.0`` rather than raising, so a partially
+        calibrated system still compiles; the staleness check below is what guards
+        against silently applying a *wrong* number.
+
+        The cavity self-Kerr phase is **not** included.  It depends on elapsed time
+        rather than on a pulse, so it belongs to the sequence, not to this layer.
+
+        Args:
+            k:        Transition index (0 = f0g1).  The layer addresses Fock ``k+1``.
+            theta:    Programmed phase [rad] for the addressed level.
+            max_fock: Highest Fock level to return; the result has ``max_fock + 1``
+                      entries.
+            n_rep:    Number of layers that will actually be played.  Both the
+                      programmed and the parasitic phases scale linearly with it.
+            on_stale: What to do when the stored record does not describe the current
+                      pulse: ``"warn"`` (default) logs a warning and still returns
+                      the stored values, ``"raise"`` raises :class:`ValueError`, and
+                      ``"ignore"`` says nothing.
+
+        Raises:
+            ValueError: When ``on_stale="raise"`` and the stored record does not match
+                the live pulse settings, or when ``on_stale`` is not one of the three
+                accepted values.
+        """
+        if on_stale not in ("warn", "raise", "ignore"):
+            raise ValueError(f"on_stale must be 'warn', 'raise' or 'ignore'; got {on_stale!r}")
+
+        tr_key = f"f{k}g{k+1}"
+        tr = self.transitions.get(tr_key)
+        phases = [0.0] * (max_fock + 1)
+
+        addressed = k + 1
+        offset = 0.0 if (tr is None or tr.snap_theta_offset is None) else float(tr.snap_theta_offset)
+        if addressed <= max_fock:
+            phases[addressed] = int(n_rep) * (float(theta) + offset)
+
+        if tr is None:
+            return phases
+
+        stored = tr.stark_phases or {}
+        if stored and on_stale != "ignore":
+            live = self.current_stark_pulse_record(k)
+            record = tr.stark_pulse_record
+            if record is None or not record.matches(live):
+                stored_desc = "no record stored" if record is None else record.describe()
+                try:
+                    pair_name = self.name
+                except AttributeError:
+                    # No parent assigned (e.g. a standalone pair in a unit test).
+                    pair_name = f"{self.qubit_name}_{self.cavity_mode_name}"
+                msg = (
+                    f"{pair_name}: stored Stark phases for {tr_key} were measured with "
+                    f"[{stored_desc}] but the current pulse is [{live.describe()}]. "
+                    "The phases scale roughly as 1/(pulse length) and are no longer valid "
+                    "- re-run node 22 (sideband SNAP Stark phase)."
+                )
+                if on_stale == "raise":
+                    raise ValueError(msg)
+                _logger.warning(msg)
+
+        for level_str, phi in stored.items():
+            m = int(level_str)
+            if m == 0 or m == addressed or m > max_fock:
+                # Level 0 is the reference; the addressed level is set from theta above.
+                continue
+            phases[m] = int(n_rep) * float(phi)
+
+        return phases
+
     # ------------------------------------------------------------------
     # QUA generation
     # ------------------------------------------------------------------
@@ -430,6 +847,85 @@ class CavityTransmonPair(QuamComponent):
                     align(sideband_drive.name, qubit.xy.name, qubit.resonator.name)
 
             align(sideband_drive.name, qubit.xy.name)
+
+    def fock_prep_qua_pc(
+        self,
+        fock_level: int,
+        qubit,
+        n_corrections=None,
+    ) -> None:
+        """Generate QUA statements to prepare Fock |fock_level⟩ with per-step parity correction.
+
+        Same f{j}g{j+1} sideband ladder as :meth:`fock_prep_qua`, but after every
+        step j a parity Ramsey (:meth:`parity_filter_qua`) checks the cavity parity
+        expected at Fock |j+1⟩. On mismatch, the measured Ramsey outcome is used to
+        force the qubit back to |f⟩ with the minimal pulse set — ``EF_x180`` only if
+        measured |e⟩, or ``x180`` + ``EF_x180`` if measured |g⟩ — and step j's
+        sideband π-pulse is replayed once. This corrects wrong-parity shots in real
+        time instead of discarding them, and is cheaper than retrying the whole
+        chain (c.f. the node-level whole-chain "sfp_pf" parity filter).
+
+        Unlike :meth:`fock_prep_qua_sfp` (which uses a 3-outcome GEF transmon-state
+        readout after each step), this checks the cavity parity itself via
+        :meth:`parity_filter_qua`, and performs at most one correction attempt per
+        step (no retry loop) to keep the per-shot QUA program bounded.
+
+        Args:
+            fock_level:    Target Fock level to prepare.
+            qubit:         QuAM transmon object.
+            n_corrections: Optional QUA int variable, incremented once per step
+                           whose parity check failed. Pass ``None`` to skip
+                           counting (no extra QUA variable allocated).
+        """
+        sideband_drive = self.sideband_drive
+        I_pf = declare(fixed)
+        pf_accepted = declare(bool)
+        ge_threshold = float(qubit.resonator.operations["readout"].threshold)
+
+        for j in range(fock_level):
+            sb_rf_j = self.get_transition_rf(j)
+            if_offset_j = int(sb_rf_j - sideband_drive.RF_frequency)
+            target_if_j = int(sideband_drive.intermediate_frequency) + if_offset_j
+
+            tr_j = self.transitions.get(f"f{j}g{j+1}")
+            flat_top_clk_j = (tr_j.pi_flat_top_length_ns // 4) if (tr_j and tr_j.pi_flat_top_length_ns) else None
+
+            ge_if_j = self.ge_if_at_fock(qubit, j)
+            ef_if_j = self.ef_if_at_fock(qubit, j)
+
+            qubit.xy.update_frequency(ge_if_j)
+            qubit.xy.play("x180")
+            qubit.xy.update_frequency(ef_if_j)
+            qubit.xy.play("EF_x180")
+
+            align(qubit.xy.name, sideband_drive.name)
+            sideband_drive.update_frequency(target_if_j)
+            self.play_sideband_flattop(flat_top_duration_clk=flat_top_clk_j)
+
+            align(sideband_drive.name, qubit.xy.name, qubit.resonator.name)
+
+            expected_parity_j = "odd" if (j + 1) % 2 else "even"
+            qubit.xy.update_frequency(self.ge_if_at_fock(qubit, j + 1))
+            self.parity_filter_qua(qubit, expected_parity_j, I_pf, pf_accepted)
+
+            with if_(~pf_accepted):
+                if n_corrections is not None:
+                    assign(n_corrections, n_corrections + 1)
+                with if_(I_pf > ge_threshold):
+                    # Measured |e⟩: one EF pulse reaches |f⟩.
+                    qubit.xy.update_frequency(ef_if_j)
+                    qubit.xy.play("EF_x180")
+                with else_():
+                    # Measured |g⟩: ge then ef pulse reaches |f⟩.
+                    qubit.xy.update_frequency(ge_if_j)
+                    qubit.xy.play("x180")
+                    qubit.xy.update_frequency(ef_if_j)
+                    qubit.xy.play("EF_x180")
+
+                align(qubit.xy.name, sideband_drive.name)
+                sideband_drive.update_frequency(target_if_j)
+                self.play_sideband_flattop(flat_top_duration_clk=flat_top_clk_j)
+                align(sideband_drive.name, qubit.xy.name)
 
     def parity_filter_qua(
         self,
