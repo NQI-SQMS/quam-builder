@@ -10,6 +10,7 @@ from quam_builder.architecture.superconducting.components.xy_drive import (
 )
 from quam_builder.architecture.superconducting.cavity.cavity_operations import (
     SNAPGate,
+    SidebandSNAPGate,
     _play_displacement,
 )
 
@@ -62,6 +63,7 @@ class CavityMode(Qubit):
 
     cavity_mode_drive: Union[XYDriveIQ, XYDriveMW] = None
     snap_gate: Optional[SNAPGate] = None
+    sideband_snap_gate: Optional[SidebandSNAPGate] = None
 
     T1: float = None
     T2ramsey: float = None
@@ -169,9 +171,9 @@ class CavityMode(Qubit):
             if reset_type == "thermal":
                 self.reset_cavity_thermal()
             elif reset_type == "active_sideband":
-                self.reset_cavity_active_sideband(**kwargs)
+                self.reset_cavity_active_sideband(log_callable=log_callable, **kwargs)
             elif reset_type == "active_sideband_v2":
-                self.reset_cavity_active_sideband_v2(**kwargs)
+                self.reset_cavity_active_sideband_v2(log_callable=log_callable, **kwargs)
         else:
             if log_callable is None:
                 log_callable = getLogger(__name__).warning
@@ -192,6 +194,7 @@ class CavityMode(Qubit):
         sideband_pulse_duration_ns: int = None,
         chi_hz: float = None,
         pair=None,
+        log_callable: Optional[Callable] = None,
     ):
         """
         Actively cool the cavity mode to vacuum using sideband π-pulses.
@@ -226,10 +229,11 @@ class CavityMode(Qubit):
                 per-level operations are absent.  Default is ``"sideband_square"``.
             fock_n: Starting photon number.  Default is 1.
             sideband_pulse_duration_ns: Override the flat-top duration [ns] for every
-                cooling step.  When ``None``, the calibrated ``sideband_cooling_time``
-                (t95 from node 35) is used if available, falling back to
-                ``pi_flat_top_length_ns``, then the pulse's own length.
-                Must be a multiple of 4 ns.
+                cooling step.  When ``None`` the duration is resolved per rung by
+                :meth:`~quam_builder.architecture.superconducting.qubit_pair.cavity_transmon_pair.CavityTransmonPair.resolve_cooling_flat_top_clk`:
+                the rung's own calibrated ``sideband_cooling_time`` (t95 from node 12),
+                else the f0g1 value as a surrogate, else ``pi_flat_top_length_ns`` with
+                a warning, else the pulse's own length.  Must be a multiple of 4 ns.
             chi_hz: Per-photon qubit frequency shift [Hz] (``pair.chi``).
                 Used only as fallback when ``pair`` is not supplied or calibrated
                 frequencies are unavailable.  Stored negative for typical
@@ -239,6 +243,8 @@ class CavityMode(Qubit):
                 and π-pulse lengths (``pair.transitions[...].pi_flat_top_length_ns``)
                 are used, and the flat-top pulse structure is applied automatically
                 when the ramp operations are present.
+            log_callable: Where to send the cooling-duration fallback warnings (e.g.
+                ``node.log``).  Defaults to the ``cavity_transmon_pair`` module logger.
         """
         base_if = int(sideband_drive.intermediate_frequency)
         use_ramps = (
@@ -273,15 +279,22 @@ class CavityMode(Qubit):
             play_name = op_name if op_name in sideband_drive.operations else f0g1_pi_pulse_name
 
             # -- Resolve flat-top duration --------------------------------------
-            flat_top_clk = None
-            if sideband_pulse_duration_ns is not None:
-                flat_top_clk = sideband_pulse_duration_ns // 4
-            elif pair is not None:
-                tr = pair.transitions.get(tr_key)
-                if tr is not None and tr.sideband_cooling_time is not None:
-                    flat_top_clk = tr.sideband_cooling_time // 4
-                elif tr is not None and tr.pi_flat_top_length_ns is not None:
-                    flat_top_clk = tr.pi_flat_top_length_ns // 4
+            # Cooling needs the long driven-dissipation duration, not a pi length.
+            # resolve_cooling_flat_top_clk walks the
+            #   override -> per-rung t95 -> f0g1 t95 -> pi length -> None
+            # chain and warns once when it has to settle for a gate duration.
+            if pair is not None:
+                flat_top_clk = pair.resolve_cooling_flat_top_clk(
+                    k,
+                    override_ns=sideband_pulse_duration_ns,
+                    log_callable=log_callable,
+                )
+            else:
+                flat_top_clk = (
+                    sideband_pulse_duration_ns // 4
+                    if sideband_pulse_duration_ns is not None
+                    else None
+                )
 
             # -- Play sideband pulse --------------------------------------------
             if pair is not None and use_ramps:
@@ -316,6 +329,7 @@ class CavityMode(Qubit):
         chi_hz: float = None,
         pair=None,
         n_repeats: int = 3,
+        log_callable: Optional[Callable] = None,
     ):
         """
         Actively cool the cavity mode to vacuum using a long sideband pulse followed by
@@ -323,8 +337,9 @@ class CavityMode(Qubit):
 
         Protocol per Fock level n = fock_n, …, 1  (transition f{k}g{k+1}, k = n-1):
           1. Update sideband drive IF to the photon-number-resolved transition.
-          2. Play a long sideband pulse (uses sideband_cooling_time / t95 from node 35 when
-             available, otherwise sideband_pulse_duration_ns or the pulse's own length).
+          2. Play a long sideband pulse (uses this rung's sideband_cooling_time / t95 from
+             node 12 when available, otherwise sideband_pulse_duration_ns or the fallbacks
+             in CavityTransmonPair.resolve_cooling_flat_top_clk).
           3. Repeat n_repeats times:
                align all elements
                qubit.reset_qubit_active_gef()   # ensures |g⟩ before π
@@ -343,13 +358,17 @@ class CavityMode(Qubit):
             f0g1_pi_pulse_name: Fallback flat-top pulse name when per-level ops are absent.
             fock_n: Starting photon number. Default is 1.
             sideband_pulse_duration_ns: Override for the long sideband pulse flat-top [ns].
-                When None the priority is: sideband_cooling_time → pi_flat_top_length_ns →
-                pulse own length. Must be a multiple of 4 ns.
+                When None the duration is resolved per rung by
+                CavityTransmonPair.resolve_cooling_flat_top_clk: this rung's
+                sideband_cooling_time → the f0g1 value → pi_flat_top_length_ns (with a
+                warning) → the pulse's own length. Must be a multiple of 4 ns.
             chi_hz: Per-photon qubit frequency shift [Hz]. Used as fallback when pair
                 transitions lack calibrated RF frequencies.
             pair: CavityTransmonPair instance. When provided, calibrated RF frequencies and
                 π-pulse lengths from pair.transitions are used.
             n_repeats: Number of (GEF reset → π → GEF reset) cycles per Fock level.
+            log_callable: Where to send the cooling-duration fallback warnings (e.g.
+                ``node.log``).  Defaults to the ``cavity_transmon_pair`` module logger.
         """
         base_if = int(sideband_drive.intermediate_frequency)
         use_ramps = (
@@ -388,15 +407,20 @@ class CavityMode(Qubit):
             )
 
             # -- Resolve long-pulse flat-top (clock cycles) -----------------------
-            long_flat_top_clk = None
-            if sideband_pulse_duration_ns is not None:
-                long_flat_top_clk = sideband_pulse_duration_ns // 4
-            elif pair is not None:
-                tr = pair.transitions.get(tr_key)
-                if tr is not None and tr.sideband_cooling_time is not None:
-                    long_flat_top_clk = tr.sideband_cooling_time // 4
-                elif tr is not None and tr.pi_flat_top_length_ns is not None:
-                    long_flat_top_clk = tr.pi_flat_top_length_ns // 4
+            # Same cooling-duration fallback chain as reset_cavity_active_sideband;
+            # see CavityTransmonPair.resolve_cooling_flat_top_clk.
+            if pair is not None:
+                long_flat_top_clk = pair.resolve_cooling_flat_top_clk(
+                    k,
+                    override_ns=sideband_pulse_duration_ns,
+                    log_callable=log_callable,
+                )
+            else:
+                long_flat_top_clk = (
+                    sideband_pulse_duration_ns // 4
+                    if sideband_pulse_duration_ns is not None
+                    else None
+                )
 
             # -- Resolve precise π flat-top (clock cycles) ------------------------
             pi_flat_top_clk = None

@@ -9,6 +9,9 @@ from quam_builder.architecture.superconducting.cavity.cavity_operations import (
     SNAPElementDrive,
     SNAPElementDriveMW,
     SNAPGate,
+    SidebandSNAPElementDrive,
+    SidebandSNAPElementDriveMW,
+    SidebandSNAPGate,
 )
 
 __all__ = [
@@ -17,6 +20,9 @@ __all__ = [
     "SNAPElementDrive",
     "SNAPElementDriveMW",
     "SNAPGate",
+    "SidebandSNAPElementDrive",
+    "SidebandSNAPElementDriveMW",
+    "SidebandSNAPGate",
 ]
 
 AnyCavity = Union[Cavity, CavityMode]

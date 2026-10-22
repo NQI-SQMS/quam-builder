@@ -130,16 +130,16 @@ class SidebandTransition(QuamComponent):
 
     Calibration workflow per transition k:
 
-    1. Node 26  (fNgN1 spectroscopy)      → ``RF_frequency``
-    2. Node 26b (fNgN1 time Rabi)         → ``pi_flat_top_length_ns``, ``rabi_rate_hz``
-    3. Node 26c (fNgN1 Ramsey)            → refined ``RF_frequency``
-    4. Node 26d (ge IQ blobs @ Fock k+1)  → ``ge_iq_threshold``
-    5. Node 26e (qubit ge @ Fock k)       → ``delta_f_focka`` (and ``CavityTransmonPair.chi`` when k=0)
-    6. Node 26f (ge Ramsey @ Fock k)      → refined ``delta_f_focka`` (and ``CavityTransmonPair.chi`` when k=0)
-    7. Node 26g (qubit ef @ Fock k)       → ``ef_delta_f_focka``
-    8. Node 26h (ef Ramsey @ Fock k)      → refined ``ef_delta_f_focka``
-    9. Node 26i (resonator spec @ Fock k) → ``resonator_f_fock_hz``
-   10. Node 35  (cavity reset test)        → ``sideband_cooling_time`` (f0g1 only)
+    1. Node 06  (fNgN1 spectroscopy)      → ``RF_frequency``
+    2. Node 06b (fNgN1 time Rabi)         → ``pi_flat_top_length_ns``, ``rabi_rate_hz``
+    3. Node 06c (fNgN1 Ramsey)            → refined ``RF_frequency``
+    4. Node 06d (ge IQ blobs @ Fock k+1)  → ``ge_iq_threshold``
+    5. Node 06e (qubit ge @ Fock k)       → ``delta_f_focka`` (and ``CavityTransmonPair.chi`` when k=0)
+    6. Node 06f (ge Ramsey @ Fock k)      → refined ``delta_f_focka`` (and ``CavityTransmonPair.chi`` when k=0)
+    7. Node 06g (qubit ef @ Fock k)       → ``ef_delta_f_focka``
+    8. Node 06h (ef Ramsey @ Fock k)      → refined ``ef_delta_f_focka``
+    9. Node 06i (resonator spec @ Fock k) → ``resonator_f_fock_hz``
+   10. Node 12  (cavity reset test)        → ``sideband_cooling_time``
    11. Node 20  (fNgN1 pulse-train fidelity) → ``decay``
 
     Attributes:
@@ -177,13 +177,20 @@ class SidebandTransition(QuamComponent):
                               dependent frequency shift of the readout resonator due to
                               higher-order qubit-cavity-resonator cross-Kerr coupling.
                               Calibrated by node 26i.
-        sideband_cooling_time: Flat-top duration [ns] at which the sideband drive
-                              achieves ≥95% cavity cooling probability (t95), measured
-                              by node 35 (cavity reset test).  Used as the default
-                              sideband pulse duration during active cavity cooling when
-                              no explicit duration is passed.  ``None`` until calibrated
-                              by node 35.  Currently only populated for the f0g1
-                              transition.  Must be a multiple of 4 ns.
+        sideband_cooling_time: Flat-top duration [ns] at which holding the sideband
+                              drive on this rung drains the level with probability
+                              ``target_P0``, measured by node 12 (cavity reset test).
+                              This is a *driven-dissipation* duration — many transmon
+                              |f⟩ lifetimes, typically hundreds of µs — and is not the
+                              same quantity as ``pi_flat_top_length_ns``, which is a
+                              coherent gate duration some hundreds of ns long.  Used as
+                              the default sideband pulse duration during active cavity
+                              cooling when no explicit duration is passed; see
+                              :meth:`CavityTransmonPair.resolve_cooling_flat_top_clk`
+                              for the fallback chain applied when a rung is not yet
+                              calibrated.  Populated per rung by node 12 when run with
+                              ``max_fock_level > 1``.  ``None`` until calibrated.
+                              Must be a multiple of 4 ns.
         decay:                Population-decay time constant [ns] of the f{k}g{k+1} SWAP
                               operation, extracted from the sideband pulse-train fidelity
                               calibration (Appendix F pulse-train protocol of
@@ -362,6 +369,12 @@ class CavityTransmonPair(QuamComponent):
     transitions: Dict[str, SidebandTransition] = field(default_factory=dict)
     extras: Dict[str, Any] = field(default_factory=dict)
 
+    #: Deduplication cache for the cooling-time fallback warnings emitted by
+    #: :meth:`resolve_cooling_flat_top_clk`, keyed by (pair name, transition, reason).
+    #: Deliberately un-annotated so it stays a plain class attribute rather than
+    #: becoming a serialised QuAM field.
+    _COOLING_WARNED = set()
+
     # ------------------------------------------------------------------
     # Frequency helpers
     # ------------------------------------------------------------------
@@ -478,6 +491,107 @@ class CavityTransmonPair(QuamComponent):
                 "Run the fNgN1 time-Rabi node (06b) first, or pass an explicit duration."
             )
         return int(tr.pi_flat_top_length_ns) // 4
+
+    def resolve_cooling_flat_top_clk(
+        self,
+        k: int,
+        override_ns: Optional[int] = None,
+        fallback_to_f0g1: bool = True,
+        log_callable: Optional[Any] = None,
+    ) -> Optional[int]:
+        """Return the flat-top duration [clock cycles] for *cooling* the f{k}g{k+1} rung.
+
+        Cooling and gating want different durations on the same rung.  A gate wants the
+        calibrated π time (``pi_flat_top_length_ns``, resolved by
+        :meth:`resolve_flat_top_clk`) — some hundreds of ns.  Draining a photon wants
+        ``sideband_cooling_time`` (node 12) — some hundreds of µs — because the reset
+        works by *driven dissipation*: the drive is held for many transmon |f⟩ lifetimes
+        so that the f→e decay makes the photon removal irreversible.  A π length used
+        here is three orders of magnitude too short and does not drain the level.
+
+        Resolution order:
+
+        1. ``override_ns``, when given.
+        2. ``transitions["f{k}g{k+1}"].sideband_cooling_time`` — the calibrated value.
+        3. ``transitions["f0g1"].sideband_cooling_time``, when ``fallback_to_f0g1`` is
+           set and this rung has none.  The cooling time is set by the transmon |f⟩
+           lifetime rather than by the rung, so the f0g1 value is a far better surrogate
+           than a π length.  Logged once as a warning.
+        4. ``transitions["f{k}g{k+1}"].pi_flat_top_length_ns``, logged once as a warning
+           that this is a gate duration and will leave the level populated.
+        5. ``None`` — the caller plays the pulse at its own configured length.
+
+        Warnings are emitted once per (pair, transition, reason) so that a reset emitted
+        inside a Python-unrolled sweep does not flood the log with the same message.
+
+        Args:
+            k:                Transition index (0 = f0g1).
+            override_ns:      Explicit flat-top duration [ns]; wins over everything.
+                              Must be a multiple of 4 ns.
+            fallback_to_f0g1: Allow step 3.  Pass False for a strict per-rung answer,
+                              which falls straight through to step 4.
+            log_callable:     Where to send the warnings (e.g. ``node.log``).  Defaults
+                              to this module's logger at WARNING level.
+
+        Returns:
+            Flat-top duration in clock cycles (4 ns each), or ``None``.
+        """
+        if override_ns is not None:
+            return int(override_ns) // 4
+
+        warn = log_callable if log_callable is not None else _logger.warning
+        tr_key = f"f{k}g{k+1}"
+        try:
+            pair_name = self.name
+        except AttributeError:
+            # No parent assigned (e.g. a standalone pair in a unit test).
+            pair_name = f"{self.qubit_name}_{self.cavity_mode_name}"
+
+        def _warn_once(reason: str, message: str) -> None:
+            token = (pair_name, tr_key, reason)
+            if token in CavityTransmonPair._COOLING_WARNED:
+                return
+            CavityTransmonPair._COOLING_WARNED.add(token)
+            warn(message)
+
+        tr = self.transitions.get(tr_key)
+        if tr is not None and tr.sideband_cooling_time:
+            return int(tr.sideband_cooling_time) // 4
+
+        if fallback_to_f0g1 and k > 0:
+            tr_0 = self.transitions.get("f0g1")
+            if tr_0 is not None and tr_0.sideband_cooling_time:
+                _warn_once(
+                    "f0g1_surrogate",
+                    f"{pair_name}: {tr_key} has no calibrated sideband_cooling_time; "
+                    f"using the f0g1 value ({tr_0.sideband_cooling_time} ns) as a "
+                    f"surrogate. Run node 12 (cavity reset test) with "
+                    f"max_fock_level >= {k + 1} to calibrate this rung properly.",
+                )
+                return int(tr_0.sideband_cooling_time) // 4
+
+        if tr is not None and tr.pi_flat_top_length_ns:
+            surrogate = (
+                "" if k == 0 else " and no f0g1 value to fall back on either"
+            )
+            _warn_once(
+                "pi_length_fallback",
+                f"{pair_name}: {tr_key} has no calibrated sideband_cooling_time"
+                f"{surrogate}, so the cooling pulse falls back to "
+                f"pi_flat_top_length_ns ({tr.pi_flat_top_length_ns} ns). That is a "
+                "coherent gate duration, not a cooling time - it is far too short to "
+                "drain this level, so the cavity reset will be largely ineffective. "
+                "Run node 12 (cavity reset test).",
+            )
+            return int(tr.pi_flat_top_length_ns) // 4
+
+        _warn_once(
+            "uncalibrated",
+            f"{pair_name}: {tr_key} has neither sideband_cooling_time nor "
+            "pi_flat_top_length_ns; playing the sideband pulse at its own configured "
+            "length. Run node 12 (cavity reset test) to calibrate the cooling time.",
+        )
+        return None
 
     def play_sideband_snap_layer_qua(
         self,
