@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import numpy as np
 from dataclasses import field
-from typing import TYPE_CHECKING, Dict, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Dict, Literal, Optional, Sequence, Union
 
 from quam.core import QuamComponent, quam_dataclass
 from quam.components.channels import MWChannel
@@ -565,6 +565,45 @@ class SidebandSNAPGate(QuamComponent):
             )
         return scale
 
+    def _gaussian_length_ns(self, fock_level: int, pair=None) -> int:
+        """Length [ns] of this rung's gaussian SNAP tone.
+
+        Read from the rung element's own ``sideband_snap`` operation when it
+        resolves, else from the owning transition via ``pair``.
+        """
+        el = self.element_for_level(fock_level)
+        if el is not None:
+            op = el.operations.get(SIDEBAND_SNAP_OP)
+            try:
+                return int(op.length)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        if pair is not None:
+            return int(pair.snap_length_ns_for(int(fock_level) - 1))
+        raise ValueError(
+            f"Cannot determine the gaussian SNAP tone length for Fock level "
+            f"|{fock_level}>: the rung element has no resolvable "
+            f"{SIDEBAND_SNAP_OP!r} operation and no pair was passed."
+        )
+
+    def _gaussian_amplitude(self, fock_level: int, pair=None) -> float:
+        """Peak amplitude [V] of this rung's gaussian SNAP tone, for the DAC budget."""
+        el = self.element_for_level(fock_level)
+        if el is not None:
+            op = el.operations.get(SIDEBAND_SNAP_OP)
+            try:
+                return float(op.amplitude)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        if pair is not None:
+            return float(pair.snap_amplitude_v(int(fock_level) - 1))
+        raise ValueError(
+            f"Cannot determine the gaussian SNAP tone amplitude for Fock level "
+            f"|{fock_level}>: the rung element has no resolvable "
+            f"{SIDEBAND_SNAP_OP!r} operation and no pair was passed. Run node 24 "
+            f"(sideband SNAP amplitude) for the f{int(fock_level) - 1}g{fock_level} rung."
+        )
+
     def _ramp_length_ns(self, fock_level: int) -> float:
         """Length [ns] of the sin^2 ramp on this rung's element (0 if absent)."""
         el = self.element_for_level(fock_level)
@@ -588,6 +627,7 @@ class SidebandSNAPGate(QuamComponent):
         n_rep: int = 1,
         dphi_sign: int = 1,
         max_amplitude_sum: Optional[float] = 1.0,
+        waveform: Literal["flattop", "gaussian"] = "flattop",
     ) -> None:
         """Apply a sideband SNAP layer with per-Fock-level phases, in parallel.
 
@@ -619,6 +659,13 @@ class SidebandSNAPGate(QuamComponent):
                 simultaneous rungs (they share one physical port).  ``None``
                 disables the check.  When ``flat_top_ns`` is not given, the
                 flat top is chosen to satisfy this cap.
+            waveform: Which sideband pulse each rung plays.  ``"flattop"``
+                (default) composes ramp + square + ramp and reaches each rung's
+                pi by scaling the amplitude to a shared duration.  ``"gaussian"``
+                plays the dedicated fixed-length SNAP tone, which is already a
+                calibrated pi at its own per-rung amplitude -- so no amplitude
+                scaling is applied, ``flat_top_ns`` is ignored, and every active
+                rung must share one tone length.
         """
         if not self.sideband_snap_elements:
             raise ValueError(
@@ -650,39 +697,71 @@ class SidebandSNAPGate(QuamComponent):
                 f"restrict the decomposition to the addressable levels."
             )
 
+        if waveform not in ("flattop", "gaussian"):
+            raise ValueError(f"waveform must be 'flattop' or 'gaussian'; got {waveform!r}")
+
         levels = [n for n, _ in active]
-        if flat_top_ns is None:
-            flat_top_ns = self.resolve_parallel_flat_top_ns(
-                levels, pair=pair, max_amplitude_sum=max_amplitude_sum)
-        flat_top_clk = int(flat_top_ns) // 4
+
+        if waveform == "gaussian":
+            # The gaussian tone is a fixed-length pulse that is already a pi at its
+            # own per-rung amplitude, so the flat-top area arithmetic
+            # (resolve_parallel_flat_top_ns / _amplitude_scale) does not apply and
+            # must not be allowed to run: scaling a calibrated pi by
+            # (ramp + T_cal)/(ramp + T) would simply detune it from pi.
+            flat_top_clk = None
+            scales = {n: None for n in levels}
+            _amps = [self._gaussian_amplitude(n, pair=pair) for n in levels]
+            # Parallel rungs start and finish together, so a shared length is not a
+            # convenience but a requirement.
+            _lengths = {n: self._gaussian_length_ns(n, pair=pair) for n in levels}
+            if len(set(_lengths.values())) > 1:
+                raise ValueError(
+                    f"Parallel gaussian SNAP needs one tone length across the active "
+                    f"rungs, but got {_lengths}. The rungs are played inside one "
+                    f"strict_timing_() block and must start and finish together: set "
+                    f"the same snap_length_ns on every transition involved, or drive "
+                    f"them one at a time."
+                )
+        else:
+            if flat_top_ns is None:
+                flat_top_ns = self.resolve_parallel_flat_top_ns(
+                    levels, pair=pair, max_amplitude_sum=max_amplitude_sum)
+            flat_top_clk = int(flat_top_ns) // 4
+            scales = {n: self._amplitude_scale(n, flat_top_ns, pair=pair) for n in levels}
+            _amps = []
+            for n in levels:
+                el = self.element_for_level(n)
+                try:
+                    nominal = float(el.operations["sideband_square"].amplitude)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    nominal = 1.0
+                _amps.append(nominal * scales[n])
 
         # Simultaneous rungs sum at the DAC.  The sideband drive normally runs
         # near full scale, so this is a real constraint, not a formality:
         # clipping would quietly distort every pulse in the layer.
-        _amps = []
-        for n in levels:
-            el = self.element_for_level(n)
-            try:
-                nominal = float(el.operations["sideband_square"].amplitude)
-            except (AttributeError, KeyError, TypeError, ValueError):
-                nominal = 1.0
-            _amps.append(nominal * self._amplitude_scale(n, flat_top_ns, pair=pair))
         _total = float(np.sum(_amps))
         if max_amplitude_sum is not None and _total > float(max_amplitude_sum) + 1e-9:
+            _fix = (
+                "Drive fewer rungs at once, lengthen the tone (snap_length_ns -- a "
+                "longer gaussian reaches pi at a lower amplitude), or raise "
+                "max_amplitude_sum if the port genuinely has the headroom."
+                if waveform == "gaussian" else
+                "Lengthen flat_top_ns (amplitude falls as 1/(ramp+T)), drive fewer "
+                "rungs at once, or raise max_amplitude_sum if the port genuinely has "
+                "the headroom."
+            )
             raise ValueError(
                 f"Driving Fock levels {levels} together needs a summed DAC "
                 f"amplitude of {_total:.3f} (per rung: "
                 f"{[round(a, 3) for a in _amps]}), above the {max_amplitude_sum} "
                 f"limit. The rungs sum on one physical port, so this would clip. "
-                f"Lengthen flat_top_ns (amplitude falls as 1/(ramp+T)), drive "
-                f"fewer rungs at once, or raise max_amplitude_sum if the port "
-                f"genuinely has the headroom."
+                + _fix
             )
 
         cavity_mode = self.parent
         cav_drive = cavity_mode.cavity_mode_drive
         elements = {n: self.element_for_level(n) for n in levels}
-        scales = {n: self._amplitude_scale(n, flat_top_ns, pair=pair) for n in levels}
 
         # Only the active rungs are aligned: every aligned element costs a
         # hardware slot on the shared port (same constraint as SNAPGate.apply).
@@ -695,12 +774,12 @@ class SidebandSNAPGate(QuamComponent):
         with strict_timing_():
             for _ in range(int(n_rep)):
                 for n, th in active:
-                    _play_sideband_pi(elements[n], flat_top_clk, scales[n])
+                    _play_sideband_pi(elements[n], flat_top_clk, scales[n], waveform)
                 for n, th in active:
                     dphi_turns = (int(dphi_sign) * (np.pi - float(th)) / (2 * np.pi)) % 1.0
                     frame_rotation_2pi(dphi_turns, elements[n].name)
                 for n, th in active:
-                    _play_sideband_pi(elements[n], flat_top_clk, scales[n])
+                    _play_sideband_pi(elements[n], flat_top_clk, scales[n], waveform)
                 for n in levels:
                     reset_frame(elements[n].name)
 
@@ -714,6 +793,7 @@ class SidebandSNAPGate(QuamComponent):
         flat_top_ns: Optional[int] = None,
         n_rep: int = 1,
         dphi_sign: int = 1,
+        waveform: Literal["flattop", "gaussian"] = "flattop",
     ) -> None:
         """Convenience wrapper: sideband SNAP on a single Fock level.
 
@@ -726,16 +806,33 @@ class SidebandSNAPGate(QuamComponent):
             )
         thetas = [0.0] * int(fock_level) + [float(theta)]
         self.apply(thetas, pair, flat_top_ns=flat_top_ns, n_rep=n_rep,
-                   dphi_sign=dphi_sign)
+                   dphi_sign=dphi_sign, waveform=waveform)
 
 
-def _play_sideband_pi(element, flat_top_clk: int, amplitude_scale: float) -> None:
-    """ramp_up + square(flat_top_clk) + ramp_down on one rung element.
+#: Operation key under which a per-rung element carries its gaussian SNAP tone.
+#: The element is already rung-specific, so it needs no rung in the name; the
+#: reference points at the pair's ``f{k}g{k+1}_snap`` operation.
+SIDEBAND_SNAP_OP = "sideband_snap"
 
-    Mirrors ``CavityTransmonPair.play_sideband_flattop`` but on a per-rung
-    element and without its own ``strict_timing_()``, because the caller already
+
+def _play_sideband_pi(
+    element,
+    flat_top_clk: Optional[int],
+    amplitude_scale: Optional[float],
+    waveform: Literal["flattop", "gaussian"] = "flattop",
+) -> None:
+    """One sideband pi-pulse on a per-rung element.
+
+    ``"flattop"`` plays ramp_up + square(flat_top_clk) + ramp_down, mirroring
+    ``CavityTransmonPair.play_sideband_flattop``.  ``"gaussian"`` plays the single
+    fixed-length SNAP tone instead, at its own calibrated amplitude.
+
+    Neither opens a ``strict_timing_()`` of its own, because the caller already
     holds one open across all rungs.
     """
+    if waveform == "gaussian":
+        element.play(SIDEBAND_SNAP_OP, amplitude_scale=amplitude_scale)
+        return
     element.play("sideband_ramp_up", amplitude_scale=amplitude_scale)
     element.play("sideband_square", amplitude_scale=amplitude_scale,
                  duration=flat_top_clk)
