@@ -9,13 +9,15 @@ from qualang_tools.wirer.connectivity.wiring_spec import WiringFrequency, Wiring
 
 CAVITY_LINE = "cavity"
 SIDEBAND_LINE = "sideband"
+Q_SWITCH_LINE = "q_switch"
 
 
 class CavityConnectivity(Connectivity):
-    """Extends Connectivity with convenience methods for cavity mode drives and sideband drives.
+    """Extends Connectivity with convenience methods for cavity mode drives, sideband
+    drives and Q-switch pumps.
 
-    Uses string line-type sentinels ("cavity", "sideband") which are natively
-    supported by qualang_tools.wirer — no package modifications required.
+    Uses string line-type sentinels ("cavity", "sideband", "q_switch") which are
+    natively supported by qualang_tools.wirer — no package modifications required.
     """
 
     def add_cavity_mode_drive_lines(
@@ -65,6 +67,36 @@ class CavityConnectivity(Connectivity):
             WiringFrequency.RF,
             WiringIOType.OUTPUT,
             SIDEBAND_LINE,
+            triggered,
+            constraints,
+            elements,
+        )
+
+    def add_cavity_q_switch_lines(
+        self,
+        pair_ids: list,
+        constraints: ChannelSpec = None,
+        triggered: bool = True,
+    ):
+        """Register IQ/MW Q-switch pump lines for qubit-cavity pairs.
+
+        The Q-switch pump drives the parametric conversion that dumps storage-cavity
+        photons into the lossy readout resonator.  Its frequency is set by the
+        cavity-to-resonator detuning, so it needs its own output rather than a retune of
+        the sideband or cavity line.
+
+        pair_ids format: "{qubit_name}_{mode_name}", e.g. "q1_alice".
+
+        Args:
+            pair_ids: List of pair identifiers (e.g. ["q1_alice", "q1_bob"]).
+            constraints: Optional channel spec to pin the allocation.
+            triggered: Whether digital trigger outputs are included.
+        """
+        elements = [self._get_or_create_ref(p) for p in pair_ids]
+        return self.add_wiring_spec(
+            WiringFrequency.RF,
+            WiringIOType.OUTPUT,
+            Q_SWITCH_LINE,
             triggered,
             constraints,
             elements,

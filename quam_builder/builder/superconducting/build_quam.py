@@ -7,6 +7,8 @@ from quam_builder.builder.superconducting.pulses import (
     add_default_transmon_pulses,
     add_default_transmon_pair_pulses,
     add_default_twpa_pulses,
+    add_q_switch_pulses,
+    add_sideband_pulses,
 )
 from quam_builder.builder.superconducting.add_transmon_drive_component import (
     add_transmon_drive_component,
@@ -30,6 +32,9 @@ from quam_builder.builder.superconducting.add_cavity_mode_drive_component import
 )
 from quam_builder.builder.superconducting.add_cavity_sideband_drive_component import (
     add_cavity_sideband_drive_component,
+)
+from quam_builder.builder.superconducting.add_cavity_q_switch_drive_component import (
+    add_cavity_q_switch_drive_component,
 )
 from quam_builder.architecture.superconducting.cavity.cavity import Cavity
 from quam_builder.architecture.superconducting.cavity.cavity_mode import CavityMode
@@ -212,6 +217,8 @@ def add_cavities(machine: AnyQuam):
                     )
                     if line_type == "sideband":
                         add_cavity_sideband_drive_component(pair, wiring_path, ports)
+                    elif line_type == "q_switch":
+                        add_cavity_q_switch_drive_component(pair, wiring_path, ports)
 
 
 def add_twpas(machine: AnyQuam):
@@ -264,6 +271,11 @@ def add_pulses(machine: AnyQuam):
     if hasattr(machine, "twpas"):
         for twpa in machine.twpas.values():
             add_default_twpa_pulses(twpa)
+
+    if hasattr(machine, "cavity_transmon_pairs"):
+        for pair in machine.cavity_transmon_pairs.values():
+            add_sideband_pulses(pair)
+            add_q_switch_pulses(pair)
 
 
 def add_octaves(
