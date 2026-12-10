@@ -1,12 +1,15 @@
 import json
 
+import numpy as np
 import pytest
 
 from quam.core import QuamRoot, quam_dataclass
 from quam_builder.architecture.superconducting.qubit_pair.cavity_transmon_pair import (
+    DEFAULT_SNAP_LENGTH_NS,
     CavityTransmonPair,
     SidebandStarkPulseRecord,
     SidebandTransition,
+    snap_operation_name,
 )
 
 
@@ -84,7 +87,7 @@ def test_existing_transition_fields_unchanged():
         "ge_iq_threshold",
         "delta_f_focka",
         "ef_delta_f_focka",
-        "dephasing",
+        "T2ramsey",
         "resonator_f_fock_hz",
         "sideband_cooling_time",
         "decay",
@@ -329,3 +332,123 @@ def test_phase_vector_no_staleness_check_without_stored_phases(pair, caplog):
 def test_phase_vector_rejects_bad_on_stale(pair):
     with pytest.raises(ValueError, match="on_stale"):
         pair.snap_layer_phase_vector(0, theta=1.0, max_fock=2, on_stale="explode")
+
+
+# ---------------------------------------------------------------------------
+# The gaussian SNAP tone: the second sideband waveform
+# ---------------------------------------------------------------------------
+
+
+def test_gaussian_fields_have_inert_defaults():
+    """An existing state file must load with the gaussian tone simply absent."""
+    tr = SidebandTransition()
+    assert tr.snap_amplitude is None
+    assert tr.snap_length_ns is None
+    assert tr.snap_detuning_hz is None
+    assert tr.snap_amplitude_calibrated is False
+
+
+def test_gaussian_fields_round_trip_through_json():
+    root = _TransitionRoot(
+        transition=SidebandTransition(
+            snap_amplitude=0.1070,
+            snap_length_ns=1000,
+            snap_detuning_hz=-324565.0,
+            snap_amplitude_calibrated=True,
+        )
+    )
+    reloaded = _TransitionRoot.load(json.loads(json.dumps(root.to_dict())))
+    tr = reloaded.transition
+    assert tr.snap_amplitude == pytest.approx(0.1070)
+    assert tr.snap_length_ns == 1000
+    assert tr.snap_detuning_hz == pytest.approx(-324565.0)
+    assert tr.snap_amplitude_calibrated is True
+
+
+def test_snap_length_falls_back_to_the_default(pair):
+    assert pair.snap_length_ns_for(0) == DEFAULT_SNAP_LENGTH_NS
+    pair.transitions["f0g1"].snap_length_ns = 2000
+    assert pair.snap_length_ns_for(0) == 2000
+    assert pair.snap_length_ns_for(0, override_ns=444) == 444
+
+
+def test_gaussian_unit_area_matches_the_envelope():
+    """Area of the truncated sigma = L/4 gaussian, summed one sample per ns."""
+    L = 1000
+    t = np.arange(L)
+    expected = float(np.sum(np.exp(-0.5 * ((t - (L - 1) / 2) / (L / 4.0)) ** 2)))
+    assert CavityTransmonPair.snap_gaussian_unit_area(L) == pytest.approx(expected)
+    # Scales linearly in L, which is what the length solver relies on.
+    assert CavityTransmonPair.snap_gaussian_unit_area(2000) == pytest.approx(2 * expected, rel=1e-3)
+
+
+def test_seed_amplitude_matches_the_flat_top_pi_area(pair):
+    """The seed is defined by equal pulse area; two sin^2 ramps contribute one ramp."""
+    seed = pair.snap_seed_amplitude(0, 1000)
+    area = 0.9 * (4208 + 200)
+    assert seed == pytest.approx(area / CavityTransmonPair.snap_gaussian_unit_area(1000))
+    # A longer tone reaches the same area at a lower peak.
+    assert pair.snap_seed_amplitude(0, 2000) == pytest.approx(seed / 2, rel=1e-3)
+
+
+def test_amplitude_source_distinguishes_seed_from_measurement(pair):
+    tr = pair.transitions["f0g1"]
+    assert pair.snap_amplitude_source(0) == "seed"
+    tr.snap_amplitude = 0.33
+    assert pair.snap_amplitude_source(0) == "seed", "a seeded value is not a measurement"
+    tr.snap_amplitude_calibrated = True
+    assert pair.snap_amplitude_source(0) == "measured"
+    assert pair.snap_amplitude_v(0) == pytest.approx(0.33)
+
+
+def test_snap_transition_rf_applies_the_stark_pull(pair):
+    tr = pair.transitions["f0g1"]
+    assert pair.snap_transition_rf(0) == pytest.approx(tr.RF_frequency)
+    tr.snap_detuning_hz = -324565.0
+    assert pair.snap_transition_rf(0) == pytest.approx(tr.RF_frequency - 324565.0)
+
+
+def test_snap_layer_total_length_counts_two_tones_per_layer(pair):
+    pair.transitions["f0g1"].snap_length_ns = 1000
+    assert pair.snap_layer_total_length_ns(0, n_rep=1, waveform="gaussian") == 2000
+    assert pair.snap_layer_total_length_ns(0, n_rep=3, waveform="gaussian") == 6000
+    # The flat-top answer is unchanged by the new argument's default.
+    assert pair.snap_layer_total_length_ns(0, n_rep=1) == 2 * (4208 + 2 * 200)
+
+
+def test_stark_pulse_record_is_waveform_specific(pair):
+    pair.transitions["f0g1"].snap_length_ns = 1000
+    pair.transitions["f0g1"].snap_amplitude = 0.107
+    flat = pair.current_stark_pulse_record(0, n_rep=1)
+    gauss = pair.current_stark_pulse_record(0, n_rep=1, waveform="gaussian")
+
+    assert flat.waveform == "flattop"
+    assert gauss.waveform == "gaussian"
+    assert gauss.snap_amplitude == pytest.approx(0.107)
+    assert gauss.snap_length_ns == 1000
+    # A phase measured with one waveform must never validate the other.
+    assert not flat.matches(gauss)
+    assert not gauss.matches(flat)
+
+
+def test_record_matches_itself_across_waveforms():
+    g1 = SidebandStarkPulseRecord(waveform="gaussian", snap_amplitude=0.107, snap_length_ns=1000)
+    g2 = SidebandStarkPulseRecord(waveform="gaussian", snap_amplitude=0.107, snap_length_ns=1000, n_rep=3)
+    assert g1.matches(g2), "n_rep is amplification, not pulse identity"
+    g3 = SidebandStarkPulseRecord(waveform="gaussian", snap_amplitude=0.107, snap_length_ns=2000)
+    assert not g1.matches(g3)
+
+
+def test_play_gaussian_without_the_operation_is_a_clear_error(pair):
+    with pytest.raises(KeyError, match="add_sideband_pulses"):
+        pair.play_sideband_snap_gaussian(0)
+
+
+def test_layer_rejects_an_unknown_waveform(pair):
+    with pytest.raises(ValueError, match="flattop.*gaussian"):
+        pair.play_sideband_snap_layer_qua(0, theta=0.0, waveform="blackman")
+
+
+def test_snap_operation_name_follows_the_rung_convention():
+    assert snap_operation_name(0) == "f0g1_snap"
+    assert snap_operation_name(2) == "f2g3_snap"
